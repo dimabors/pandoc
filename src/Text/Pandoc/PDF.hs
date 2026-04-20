@@ -25,7 +25,7 @@ import qualified Data.ByteString as BS
 import Data.ByteString.Lazy (ByteString)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Lazy.Char8 as BC
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Lazy as TL
@@ -199,21 +199,46 @@ makeWithWkhtmltopdf program pdfargs writer opts doc@(Pandoc meta _) = do
              (return . literal . stringify)
              meta
   let toArgs (f, mbd) = maybe [] (\d -> ["--" <> f, T.unpack d]) mbd
+  -- Security: metadata values for margins and page-size are sanitized to
+  -- prevent injection of wkhtmltopdf flags or file paths.
+  -- footer-html and header-html are excluded entirely because they accept
+  -- file paths or URLs that wkhtmltopdf would read, enabling local file
+  -- exfiltration via crafted documents.
+  let sanitizeDimension val =
+        let v = T.strip val
+        in  if T.all (\c -> c `elem` ("0123456789.incmptxe " :: [Char])) v
+               && not (T.null v)
+            then Just v
+            else Nothing
+  let safeField field val = case sanitizeDimension =<< val of
+                              Just v  -> Just (field, Just v)
+                              Nothing -> case val of
+                                           Nothing -> Just (field, Nothing)
+                                           Just _  -> Nothing  -- discard unsafe
   let args   = mathArgs ++ concatMap toArgs
-                 [("page-size", getField "papersize" meta')
-                 ,("title", getField "title" meta')
-                 ,("margin-bottom", Just $ fromMaybe "1.2in"
-                            (getField "margin-bottom" meta'))
-                 ,("margin-top", Just $ fromMaybe "1.25in"
-                            (getField "margin-top" meta'))
-                 ,("margin-right", Just $ fromMaybe "1.25in"
-                            (getField "margin-right" meta'))
-                 ,("margin-left", Just $ fromMaybe "1.25in"
-                            (getField "margin-left" meta'))
-                 ,("footer-html", getField "footer-html" meta')
-                 ,("header-html", getField "header-html" meta')
-                 ] ++ ("--enable-local-file-access" : pdfargs)
+                 ([ ("page-size", getField "papersize" meta'
+                        >>= sanitizeDimension)
+                  , ("title", getField "title" meta')
+                  ] ++
+                  catMaybes
+                  [ safeField "margin-bottom"
+                      (Just $ fromMaybe "1.2in"
+                               (getField "margin-bottom" meta'))
+                  , safeField "margin-top"
+                      (Just $ fromMaybe "1.25in"
+                               (getField "margin-top" meta'))
+                  , safeField "margin-right"
+                      (Just $ fromMaybe "1.25in"
+                               (getField "margin-right" meta'))
+                  , safeField "margin-left"
+                      (Just $ fromMaybe "1.25in"
+                               (getField "margin-left" meta'))
+                  ])
+                 ++ ("--enable-local-file-access" : pdfargs)
                  -- see #6474
+                 -- Note: footer-html and header-html metadata fields are
+                 -- intentionally NOT passed to wkhtmltopdf as they accept
+                 -- file paths/URLs that could be used for local file exfil.
   source <- writer opts doc
   verbosity <- getVerbosity
   liftIO $ toPdfViaTempFile verbosity program args (:[]) ".html" source

@@ -45,9 +45,11 @@ import Data.Char (toLower)
 import System.Directory (doesDirectoryExist, createDirectory,
                          createDirectoryIfMissing)
 import Codec.Archive.Zip (toArchiveOrFail,
-                          extractFilesFromArchive, ZipOption(..))
+                          extractFilesFromArchive, ZipOption(..),
+                          zEntries, eRelativePath)
 import System.Exit (exitSuccess)
-import System.FilePath ( takeBaseName, takeExtension, takeDirectory)
+import System.FilePath ( takeBaseName, takeExtension, takeDirectory,
+                        isRelative, splitDirectories)
 import System.IO (nativeNewline, stdout)
 import qualified System.IO as IO (Newline (..))
 import Data.Version (showVersion)
@@ -131,7 +133,21 @@ convertWithOpts scriptingEngine opts = do
              let zipopts = [OptRecursive, OptDestination outputFile] ++
                            [OptVerbose | optVerbosity opts == INFO]
              case toArchiveOrFail bs of
-               Right archive -> extractFilesFromArchive zipopts archive
+               Right archive -> do
+                 -- Zip Slip protection: validate that no archive entry
+                 -- contains path traversal components (e.g. "../")
+                 -- or absolute paths before extracting.
+                 let unsafeEntries =
+                       [ eRelativePath e
+                       | e <- zEntries archive
+                       , let p = eRelativePath e
+                       , not (isRelative p)
+                           || ".." `elem` splitDirectories p
+                       ]
+                 case unsafeEntries of
+                   (bad:_) -> E.throwIO $ PandocShouldNeverHappenError $
+                                "Unsafe path in archive entry: " <> T.pack bad
+                   [] -> extractFilesFromArchive zipopts archive
                Left e -> E.throwIO $ PandocShouldNeverHappenError $ T.pack e
           | otherwise -> writeFnBinary outputFile bs
 
@@ -172,6 +188,12 @@ convertWithOpts' scriptingEngine istty datadir opts = do
   (reader, readerExts) <-
     if ".lua" `T.isSuffixOf` readerNameBase
        then do
+            -- Sandbox safety: custom Lua readers run with full IO and
+            -- bypass the sandbox.  Refuse to load them under --sandbox.
+            when (optSandbox opts) $
+              throwError $ PandocAppError $
+                "Custom Lua readers are not allowed with --sandbox, " <>
+                "as they can perform arbitrary IO operations."
             let scriptPath = T.unpack readerNameBase
             components <- engineLoadCustom scriptingEngine scriptPath
             r <- case customReader components of
@@ -274,6 +296,19 @@ convertWithOpts' scriptingEngine istty datadir opts = do
   when (any isPandocCiteproc filters) $
     report $ Deprecated "pandoc-citeproc filter"
              "Use --citeproc instead."
+
+  -- Sandbox safety: refuse to run external filters (JSON/Lua) when
+  -- --sandbox is active, since filters execute with full IO capabilities
+  -- and would bypass the sandbox restrictions.  CiteprocFilter is built-in
+  -- and safe.
+  let hasExternalFilter (LuaFilter _)  = True
+      hasExternalFilter (JSONFilter _) = True
+      hasExternalFilter CiteprocFilter = False
+  when (optSandbox opts && any hasExternalFilter filters) $
+    throwError $ PandocAppError $
+      "External filters (--filter, --lua-filter) are not allowed " <>
+      "with --sandbox, as they can perform arbitrary IO operations.\n" <>
+      "Remove the --sandbox flag or the external filter options."
 
   let cslMetadata =
         maybe id (setMeta "csl") (optCSL opts) .

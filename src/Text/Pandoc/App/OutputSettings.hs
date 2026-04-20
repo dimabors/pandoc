@@ -126,6 +126,12 @@ optToOutputSettings scriptingEngine opts = do
   (writer, writerExts', mtemplate) <-
     if "lua" `T.isSuffixOf` format
     then do
+      -- Sandbox safety: custom Lua writers run with full IO and
+      -- bypass the sandbox.  Refuse to load them under --sandbox.
+      when (optSandbox opts) $
+        throwError $ PandocAppError $
+          "Custom Lua writers are not allowed with --sandbox, " <>
+          "as they can perform arbitrary IO operations."
       let path = T.unpack format
       components <- engineLoadCustom scriptingEngine path
       w <- case customWriter components of
